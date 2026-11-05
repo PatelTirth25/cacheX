@@ -142,6 +142,8 @@ struct ManagedServer {
     child: Child,
     address: String,
     dashboard_address: String,
+    replication_factor: usize,
+    nodes: String,
 }
 
 #[derive(Clone, Copy)]
@@ -175,6 +177,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         print_usage();
         return Ok(());
+    }
+    if args.iter().any(|arg| arg == "--manager-only") {
+        return run_manager_only(&args).await;
     }
     let addr = option(&args, "--addr", "CACHEX_ADDR", DEFAULT_ADDR);
     let capacity = option(
@@ -217,6 +222,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(
             format!("CACHEX_NODE_ID/address ({node_id}={addr}) is not in CACHEX_NODES").into(),
         );
+    }
+    if replication_factor > nodes.len() {
+        return Err(format!(
+            "replication factor {replication_factor} needs at least {replication_factor} nodes in --nodes (got {})",
+            nodes.len()
+        )
+        .into());
     }
     let topology = Arc::new(ClusterClient::new_with_replication_factor(
         nodes,
@@ -306,6 +318,47 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+async fn run_manager_only(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let dashboard_addr = option(
+        args,
+        "--dashboard-addr",
+        "CACHEX_DASHBOARD_ADDR",
+        "127.0.0.1:7600",
+    );
+    let listener = TcpListener::bind(&dashboard_addr).await?;
+    let node_id = "dashboard-manager".to_string();
+    let address = "127.0.0.1:0".to_string();
+    let topology = Arc::new(ClusterClient::new(
+        vec![Node {
+            id: node_id.clone(),
+            address: address.clone(),
+        }],
+        cachex_client::PartitionerKind::Consistent,
+    )?);
+    let store: SharedStore = Arc::new(Mutex::new(Store::new(1, node_id.clone(), address)));
+    let health: SharedHealth = Arc::new(Mutex::new(HashMap::new()));
+    let managed_servers: SharedManagedServers = Arc::new(Mutex::new(HashMap::new()));
+    let metrics: SharedMetrics = Arc::new(RuntimeMetrics::new());
+    println!(
+        "CacheX dashboard supervisor running at http://{}",
+        dashboard_addr
+    );
+    dashboard_loop(
+        listener,
+        store,
+        topology,
+        health,
+        managed_servers,
+        metrics,
+        node_id,
+        1,
+        "consistent".into(),
+        0,
+        String::new(),
+    )
+    .await
+}
+
 fn option(args: &[String], flag: &str, env_name: &str, default: &str) -> String {
     option_optional(args, flag, env_name).unwrap_or_else(|| default.to_string())
 }
@@ -335,6 +388,7 @@ fn print_usage() {
     println!("  --capacity <number>");
     println!("  --heartbeat-interval-ms <ms>");
     println!("  --dashboard-addr <host:port>");
+    println!("  --manager-only                  Run supervisor API without a cache node");
 }
 
 async fn dashboard_loop(
@@ -612,6 +666,8 @@ async fn managed_server_status(servers: &SharedManagedServers) -> Vec<serde_json
                 "pid": server.child.id(),
                 "address": server.address,
                 "dashboard_address": server.dashboard_address,
+                "replication_factor": server.replication_factor,
+                "nodes": server.nodes,
                 "status": "running",
             })
         })
@@ -650,7 +706,7 @@ async fn start_managed_server(
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(1000);
 
-    let parsed_nodes = parse_nodes(nodes).map_err(|error| error.to_string())?;
+    let mut parsed_nodes = parse_nodes(nodes).map_err(|error| error.to_string())?;
     if !parsed_nodes
         .iter()
         .any(|node| node.id == node_id && node.address == address)
@@ -662,8 +718,43 @@ async fn start_managed_server(
     if servers.contains_key(&node_id) {
         return Err(format!("managed server '{node_id}' is already running"));
     }
+    for (managed_id, server) in servers.iter() {
+        if let Some(node) = parsed_nodes.iter().find(|node| node.id == *managed_id) {
+            if node.address != server.address {
+                return Err(format!(
+                    "topology address for managed node '{managed_id}' must be {}",
+                    server.address
+                ));
+            }
+        } else {
+            parsed_nodes.push(Node {
+                id: managed_id.clone(),
+                address: server.address.clone(),
+            });
+        }
+    }
+    let nodes_arg = parsed_nodes
+        .iter()
+        .map(|node| format!("{}={}", node.id, node.address))
+        .collect::<Vec<_>>()
+        .join(",");
+    if replication_factor as usize > parsed_nodes.len() {
+        return Err(format!(
+            "replication factor {replication_factor} needs at least {replication_factor} nodes in the cluster topology (got {})",
+            parsed_nodes.len()
+        ));
+    }
+    for (label, address) in [
+        ("cache", address.as_str()),
+        ("dashboard", dashboard_address.as_str()),
+    ] {
+        let probe = TcpListener::bind(address).await.map_err(|error| {
+            format!("cannot start {node_id}: {label} address {address} is unavailable: {error}")
+        })?;
+        drop(probe);
+    }
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-    let child = ProcessCommand::new(executable)
+    let mut child = ProcessCommand::new(executable)
         .args([
             "--node-id",
             &node_id,
@@ -674,7 +765,7 @@ async fn start_managed_server(
             "--dashboard-addr",
             &dashboard_address,
             "--nodes",
-            nodes,
+            &nodes_arg,
             "--partitioner",
             partitioner,
             "--replication-factor",
@@ -690,12 +781,19 @@ async fn start_managed_server(
         .spawn()
         .map_err(|error| format!("failed to start server: {error}"))?;
     let pid = child.id();
+    if let Err(error) = wait_for_server_ready(&mut child, &dashboard_address).await {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
     servers.insert(
         node_id.clone(),
         ManagedServer {
             child,
             address: address.clone(),
             dashboard_address: dashboard_address.clone(),
+            replication_factor: replication_factor as usize,
+            nodes: nodes_arg.clone(),
         },
     );
     Ok(json!({
@@ -703,8 +801,46 @@ async fn start_managed_server(
         "pid": pid,
         "address": address,
         "dashboard_address": dashboard_address,
+        "replication_factor": replication_factor,
+        "nodes": nodes_arg,
         "status": "starting",
     }))
+}
+
+async fn wait_for_server_ready(child: &mut Child, dashboard_address: &str) -> Result<(), String> {
+    for _ in 0..30 {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|error| format!("failed to check server startup: {error}"))?
+        {
+            return Err(format!(
+                "server exited during startup ({status}); check for a cache or dashboard address conflict"
+            ));
+        }
+        if let Ok(Ok(mut stream)) = timeout(
+            Duration::from_millis(150),
+            TcpStream::connect(dashboard_address),
+        )
+        .await
+        {
+            let _ = stream
+                .write_all(b"GET /api/health HTTP/1.1\r\nHost: cachex\r\nConnection: close\r\n\r\n")
+                .await;
+            let mut response = Vec::new();
+            if timeout(
+                Duration::from_millis(150),
+                stream.read_to_end(&mut response),
+            )
+            .await
+            .is_ok()
+                && response.starts_with(b"HTTP/1.1 200")
+            {
+                return Ok(());
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err("server did not become ready within 3 seconds".into())
 }
 
 async fn stop_managed_server(

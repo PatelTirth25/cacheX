@@ -106,6 +106,18 @@ Open `http://localhost:5173`. For the two-node commands above, enter
 The dashboard reads live overview data from the selected node and can issue
 GET, SET, and DELETE operations through `/api/command`.
 
+### Start the dashboard without a cache server
+
+Start the standalone supervisor API in one terminal:
+
+```powershell
+cargo run -p cachex-server -- --manager-only --dashboard-addr 127.0.0.1:7600
+```
+
+Open the React dashboard and connect it to `http://127.0.0.1:7600`. In
+**Server manager**, start `node-1`; the supervisor launches and manages it.
+The dashboard API remains available even if every cache node is stopped.
+
 ### Start node B from the dashboard
 
 The dashboard can supervise additional local `cachex-server` processes. Start

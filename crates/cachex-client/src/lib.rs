@@ -194,6 +194,7 @@ impl ClusterClient {
             None => vec![&self.nodes[0]],
         };
         let mut last_error = None;
+        let mut saw_get_miss = false;
         for node in candidates {
             let result = timeout(Duration::from_secs(2), async {
                 let mut stream = TcpStream::connect(&node.address).await?;
@@ -206,6 +207,11 @@ impl ClusterClient {
             })
             .await;
             match result {
+                Ok(Ok(Response::Value(None))) if matches!(&command, Command::Get { .. }) => {
+                    // A missing value on the primary can mean a replica has the
+                    // surviving copy (for example after a node restart).
+                    saw_get_miss = true;
+                }
                 Ok(Ok(response)) => return Ok(response),
                 Ok(Err(error)) => last_error = Some(ClientError::Io(error)),
                 Err(_) => {
@@ -215,6 +221,9 @@ impl ClusterClient {
                     )))
                 }
             }
+        }
+        if saw_get_miss {
+            return Ok(Response::Value(None));
         }
         Err(last_error.unwrap_or_else(|| ClientError::Protocol("no candidate nodes".into())))
     }
