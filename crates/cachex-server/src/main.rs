@@ -1,19 +1,25 @@
+mod manager;
+
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::process::{Child, Command as ProcessCommand, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex as StdMutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use cachex_client::{ClusterClient, Node, parse_nodes, partitioner_from_env};
+use cachex_client::{
+    ClusterClient, Node, parse_nodes, partitioner_from_env, stable_hash,
+    validate_replication_factor,
+};
 use cachex_protocol::{Command, Response, read_framed, write_framed};
 use cachex_server::storage::{Aof, SharedStore, Store};
+use manager::{ClusterConfig, ServerConfig, SharedManagedServers};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 const DEFAULT_ADDR: &str = "127.0.0.1:7000";
@@ -22,8 +28,8 @@ const DEFAULT_NODE_ID: &str = "node-1";
 const AOF_PATH: &str = "cachex.aof";
 
 type SharedHealth = Arc<Mutex<HashMap<String, NodeHealth>>>;
-type SharedManagedServers = Arc<Mutex<HashMap<String, ManagedServer>>>;
 type SharedMetrics = Arc<RuntimeMetrics>;
+type MutationLocks = [Mutex<()>; 64];
 
 struct RuntimeMetrics {
     requests: AtomicU64,
@@ -138,18 +144,44 @@ fn lock_metrics<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-struct ManagedServer {
-    child: Child,
-    address: String,
-    dashboard_address: String,
-    replication_factor: usize,
-    nodes: String,
+struct Dashboard {
+    store: SharedStore,
+    topology: Arc<ClusterClient>,
+    health: SharedHealth,
+    managed_servers: SharedManagedServers,
+    metrics: SharedMetrics,
+    local: Option<ServerConfig>,
 }
 
 #[derive(Clone, Copy)]
 struct NodeHealth {
     failures: u32,
     state: NodeState,
+}
+
+impl NodeHealth {
+    fn record_probe(&mut self, node_id: &str, healthy: bool) {
+        if healthy {
+            if matches!(self.state, NodeState::Suspect | NodeState::Dead) {
+                eprintln!("heartbeat: node {node_id} RECOVERED");
+            }
+            self.failures = 0;
+            self.state = NodeState::Healthy;
+            return;
+        }
+        self.failures = self.failures.saturating_add(1);
+        match self.failures {
+            1 => {
+                self.state = NodeState::Suspect;
+                eprintln!("heartbeat: node {node_id} SUSPECT");
+            }
+            3 => {
+                self.state = NodeState::Dead;
+                eprintln!("heartbeat: node {node_id} DEAD");
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -204,8 +236,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "CACHEX_REPLICATION_FACTOR",
         "1",
     )
-    .parse::<usize>()?
-    .clamp(1, 2);
+    .parse::<usize>()?;
     let partitioner_name = option(&args, "--partitioner", "CACHEX_PARTITIONER", "consistent");
     let partitioner = partitioner_from_env(&partitioner_name)?;
     let nodes = match option_optional(&args, "--nodes", "CACHEX_NODES") {
@@ -223,15 +254,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             format!("CACHEX_NODE_ID/address ({node_id}={addr}) is not in CACHEX_NODES").into(),
         );
     }
-    if replication_factor > nodes.len() {
-        return Err(format!(
-            "replication factor {replication_factor} needs at least {replication_factor} nodes in --nodes (got {})",
-            nodes.len()
-        )
-        .into());
+    validate_replication_factor(replication_factor, nodes.len())?;
+    let heartbeat_interval_ms = option(
+        &args,
+        "--heartbeat-interval-ms",
+        "CACHEX_HEARTBEAT_INTERVAL_MS",
+        "1000",
+    )
+    .parse::<u64>()?;
+    if heartbeat_interval_ms == 0 {
+        return Err("heartbeat interval must be positive".into());
     }
     let topology = Arc::new(ClusterClient::new_with_replication_factor(
-        nodes,
+        nodes.clone(),
         partitioner,
         replication_factor,
     )?);
@@ -250,69 +285,66 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .collect(),
     ));
-    let managed_servers: SharedManagedServers = Arc::new(Mutex::new(HashMap::new()));
-    let metrics: SharedMetrics = Arc::new(RuntimeMetrics::new());
+    let listener = TcpListener::bind(&addr).await?;
+    let dashboard_listener = TcpListener::bind(&dashboard_addr).await?;
     let store: SharedStore = Arc::new(Mutex::new(Store::recover(
         &aof_path,
         capacity,
-        node_id,
+        node_id.clone(),
         addr.clone(),
     )));
     store.lock().await.set_aof(Aof::open(&aof_path));
-    let listener = TcpListener::bind(&addr).await?;
-    let dashboard_listener = TcpListener::bind(&dashboard_addr).await?;
+    let dashboard = Arc::new(Dashboard {
+        store,
+        topology,
+        health,
+        managed_servers: Arc::default(),
+        metrics: Arc::new(RuntimeMetrics::new()),
+        local: Some(ServerConfig {
+            node_id,
+            address: addr.clone(),
+            dashboard_address: dashboard_addr.clone(),
+            aof_path,
+            cluster: Arc::new(ClusterConfig {
+                nodes,
+                partitioner,
+                replication_factor,
+            }),
+            capacity,
+            heartbeat_interval_ms,
+        }),
+    });
     println!(
         "CacheX server running on {} (capacity: {}, replication factor: {})",
         addr, capacity, replication_factor
     );
-    let heartbeat_interval_ms = option(
-        &args,
-        "--heartbeat-interval-ms",
-        "CACHEX_HEARTBEAT_INTERVAL_MS",
-        "1000",
-    )
-    .parse::<u64>()?;
     spawn_heartbeat(
-        Arc::clone(&topology),
+        Arc::clone(&dashboard.topology),
         heartbeat_interval_ms,
-        Arc::clone(&health),
+        Arc::clone(&dashboard.health),
     );
     println!("Dashboard API available at http://{}", dashboard_addr);
-    let dashboard_store = Arc::clone(&store);
-    let dashboard_topology = Arc::clone(&topology);
-    let dashboard_health = Arc::clone(&health);
-    let dashboard_managed_servers = Arc::clone(&managed_servers);
-    let dashboard_metrics = Arc::clone(&metrics);
-    let dashboard_node_id = store.lock().await.node_id().to_string();
-    tokio::spawn(async move {
-        if let Err(error) = dashboard_loop(
-            dashboard_listener,
-            dashboard_store,
-            dashboard_topology,
-            dashboard_health,
-            dashboard_managed_servers,
-            dashboard_metrics,
-            dashboard_node_id,
-            replication_factor,
-            partitioner_name,
-            capacity,
-            aof_path,
-        )
-        .await
-        {
-            eprintln!("Dashboard API stopped: {error}");
-        }
-    });
+    let result = tokio::select! {
+        result = dashboard_loop(dashboard_listener, Arc::clone(&dashboard)) => result,
+        result = serve_cache(listener, Arc::clone(&dashboard)) => result,
+        signal = tokio::signal::ctrl_c() => signal.map_err(Into::into),
+    };
+    manager::shutdown(&dashboard.managed_servers).await;
+    result
+}
+
+async fn serve_cache(
+    listener: TcpListener,
+    dashboard: Arc<Dashboard>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mutation_locks: Arc<MutationLocks> = Arc::new(std::array::from_fn(|_| Mutex::new(())));
     loop {
         let (stream, peer) = listener.accept().await?;
-        let store = Arc::clone(&store);
-        let topology = Arc::clone(&topology);
-        let metrics = Arc::clone(&metrics);
+        let dashboard = Arc::clone(&dashboard);
+        let mutation_locks = Arc::clone(&mutation_locks);
         tokio::spawn(async move {
-            if let Err(e) =
-                handle_connection(stream, peer, store, topology, metrics, replication_factor).await
-            {
-                eprintln!("Connection error: {}", e);
+            if let Err(error) = handle_connection(stream, peer, &dashboard, &mutation_locks).await {
+                eprintln!("Connection error: {error}");
             }
         });
     }
@@ -335,28 +367,24 @@ async fn run_manager_only(args: &[String]) -> Result<(), Box<dyn std::error::Err
         }],
         cachex_client::PartitionerKind::Consistent,
     )?);
-    let store: SharedStore = Arc::new(Mutex::new(Store::new(1, node_id.clone(), address)));
-    let health: SharedHealth = Arc::new(Mutex::new(HashMap::new()));
-    let managed_servers: SharedManagedServers = Arc::new(Mutex::new(HashMap::new()));
-    let metrics: SharedMetrics = Arc::new(RuntimeMetrics::new());
+    let dashboard = Arc::new(Dashboard {
+        store: Arc::new(Mutex::new(Store::new(1, node_id, address))),
+        topology,
+        health: Arc::default(),
+        managed_servers: Arc::default(),
+        metrics: Arc::new(RuntimeMetrics::new()),
+        local: None,
+    });
     println!(
         "CacheX dashboard supervisor running at http://{}",
         dashboard_addr
     );
-    dashboard_loop(
-        listener,
-        store,
-        topology,
-        health,
-        managed_servers,
-        metrics,
-        node_id,
-        1,
-        "consistent".into(),
-        0,
-        String::new(),
-    )
-    .await
+    let result = tokio::select! {
+        result = dashboard_loop(listener, Arc::clone(&dashboard)) => result,
+        signal = tokio::signal::ctrl_c() => signal.map_err(Into::into),
+    };
+    manager::shutdown(&dashboard.managed_servers).await;
+    result
 }
 
 fn option(args: &[String], flag: &str, env_name: &str, default: &str) -> String {
@@ -366,7 +394,10 @@ fn option(args: &[String], flag: &str, env_name: &str, default: &str) -> String 
 fn default_dashboard_addr(cache_addr: &str) -> String {
     cache_addr
         .parse::<SocketAddr>()
-        .map(|address| format!("{}:{}", address.ip(), address.port().saturating_add(1000)))
+        .map(|mut address| {
+            address.set_port(address.port().saturating_add(1000));
+            address.to_string()
+        })
         .unwrap_or_else(|_| "127.0.0.1:8000".into())
 }
 
@@ -384,7 +415,7 @@ fn print_usage() {
     println!("  --aof-path <path>               AOF file path");
     println!("  --nodes <id=addr,...>           Static cluster topology");
     println!("  --partitioner <consistent|modulo>");
-    println!("  --replication-factor <1|2>");
+    println!("  --replication-factor <copies>  Between 1 and the number of nodes");
     println!("  --capacity <number>");
     println!("  --heartbeat-interval-ms <ms>");
     println!("  --dashboard-addr <host:port>");
@@ -393,43 +424,13 @@ fn print_usage() {
 
 async fn dashboard_loop(
     listener: TcpListener,
-    store: SharedStore,
-    topology: Arc<ClusterClient>,
-    health: SharedHealth,
-    managed_servers: SharedManagedServers,
-    metrics: SharedMetrics,
-    local_node_id: String,
-    replication_factor: usize,
-    partitioner: String,
-    capacity: usize,
-    aof_path: String,
+    dashboard: Arc<Dashboard>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     loop {
         let (stream, _) = listener.accept().await?;
-        let store = Arc::clone(&store);
-        let topology = Arc::clone(&topology);
-        let health = Arc::clone(&health);
-        let managed_servers = Arc::clone(&managed_servers);
-        let metrics = Arc::clone(&metrics);
-        let local_node_id = local_node_id.clone();
-        let partitioner = partitioner.clone();
-        let aof_path = aof_path.clone();
+        let dashboard = Arc::clone(&dashboard);
         tokio::spawn(async move {
-            if let Err(error) = handle_dashboard_request(
-                stream,
-                store,
-                topology,
-                health,
-                managed_servers,
-                metrics,
-                local_node_id,
-                replication_factor,
-                partitioner,
-                capacity,
-                aof_path,
-            )
-            .await
-            {
+            if let Err(error) = handle_dashboard_request(stream, &dashboard).await {
                 eprintln!("Dashboard request error: {error}");
             }
         });
@@ -438,16 +439,7 @@ async fn dashboard_loop(
 
 async fn handle_dashboard_request(
     mut stream: TcpStream,
-    store: SharedStore,
-    topology: Arc<ClusterClient>,
-    health: SharedHealth,
-    managed_servers: SharedManagedServers,
-    metrics: SharedMetrics,
-    local_node_id: String,
-    replication_factor: usize,
-    partitioner: String,
-    capacity: usize,
-    aof_path: String,
+    dashboard: &Dashboard,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let request = read_http_request(&mut stream).await?;
     let mut lines = request.splitn(2, "\r\n");
@@ -468,12 +460,18 @@ async fn handle_dashboard_request(
 
     match (method, path) {
         ("GET", "/api/health") => {
-            write_json_response(&mut stream, 200, &json!({"status": "ok"})).await?;
+            write_json_response(
+                &mut stream,
+                200,
+                &json!({"status": "ok", "pid": std::process::id()}),
+            )
+            .await?;
         }
         ("GET", "/api/overview") => {
-            let store = store.lock().await;
-            let health = health.lock().await;
-            let nodes: Vec<_> = topology
+            let store = dashboard.store.lock().await;
+            let health = dashboard.health.lock().await;
+            let nodes: Vec<_> = dashboard
+                .topology
                 .nodes()
                 .iter()
                 .map(|node| {
@@ -486,7 +484,7 @@ async fn handle_dashboard_request(
                         "address": node.address,
                         "status": node_health.state.as_str(),
                         "failure_count": node_health.failures,
-                        "local": node.id == local_node_id,
+                        "local": node.id == store.node_id(),
                     })
                 })
                 .collect();
@@ -499,20 +497,23 @@ async fn handle_dashboard_request(
                     "uptime_secs": store.uptime_secs()
                 },
                 "nodes": nodes,
-                "replication_factor": replication_factor,
-                "partitioner": partitioner,
-                "capacity": capacity,
-                "aof_path": aof_path,
+                "replication_factor": dashboard.topology.replication_factor(),
+                "partitioner": dashboard.local.as_ref().map_or("consistent", |local| local.cluster.partitioner.as_str()),
+                "capacity": dashboard.local.as_ref().map_or(0, |local| local.capacity),
+                "aof_path": dashboard.local.as_ref().map_or("", |local| local.aof_path.as_str()),
             });
+            drop(health);
+            drop(store);
             write_json_response(&mut stream, 200, &overview).await?;
         }
         ("GET", "/api/metrics") => {
-            let store = store.lock().await;
-            let snapshot = metrics.snapshot();
-            write_json_response(&mut stream, 200, &metrics_payload(&store, snapshot)).await?;
+            let store = dashboard.store.lock().await;
+            let payload = metrics_payload(&store, dashboard.metrics.snapshot());
+            drop(store);
+            write_json_response(&mut stream, 200, &payload).await?;
         }
         ("GET", "/api/cluster-metrics") => {
-            let nodes = cluster_metrics(&topology, &health, &local_node_id, &store, &metrics).await;
+            let nodes = cluster_metrics(dashboard).await;
             write_json_response(&mut stream, 200, &json!({"nodes": nodes})).await?;
         }
         ("POST", "/api/command") => {
@@ -531,8 +532,8 @@ async fn handle_dashboard_request(
                     return Ok(());
                 }
             };
-            let route = command_route(&command, &topology, replication_factor);
-            match topology.execute(command).await {
+            let route = command_route(&command, &dashboard.topology);
+            match dashboard.topology.execute(command).await {
                 Ok(response) => {
                     write_json_response(
                         &mut stream,
@@ -552,11 +553,13 @@ async fn handle_dashboard_request(
             }
         }
         ("GET", "/api/servers") => {
-            let servers = managed_server_status(&managed_servers).await;
+            let servers = manager::statuses(&dashboard.managed_servers).await;
             write_json_response(&mut stream, 200, &json!({"servers": servers})).await?;
         }
         ("POST", "/api/servers/start") => {
-            match start_managed_server(body, &managed_servers).await {
+            match manager::start_server(body, &dashboard.managed_servers, dashboard.local.as_ref())
+                .await
+            {
                 Ok(server) => {
                     write_json_response(&mut stream, 201, &json!({"server": server})).await?
                 }
@@ -565,10 +568,28 @@ async fn handle_dashboard_request(
                 }
             }
         }
-        ("POST", "/api/servers/stop") => match stop_managed_server(body, &managed_servers).await {
-            Ok(server) => write_json_response(&mut stream, 200, &json!({"server": server})).await?,
-            Err(error) => write_json_response(&mut stream, 400, &json!({"error": error})).await?,
-        },
+        ("POST", "/api/servers/start-cluster") => {
+            match manager::start_cluster(body, &dashboard.managed_servers, dashboard.local.as_ref())
+                .await
+            {
+                Ok(servers) => {
+                    write_json_response(&mut stream, 201, &json!({"servers": servers})).await?
+                }
+                Err(error) => {
+                    write_json_response(&mut stream, 400, &json!({"error": error})).await?
+                }
+            }
+        }
+        ("POST", "/api/servers/stop") => {
+            match manager::stop(body, &dashboard.managed_servers).await {
+                Ok(server) => {
+                    write_json_response(&mut stream, 200, &json!({"server": server})).await?
+                }
+                Err(error) => {
+                    write_json_response(&mut stream, 400, &json!({"error": error})).await?
+                }
+            }
+        }
         _ => write_json_response(&mut stream, 404, &json!({"error": "not found"})).await?,
     }
     Ok(())
@@ -602,279 +623,76 @@ fn metrics_payload(store: &Store, snapshot: MetricSnapshot) -> serde_json::Value
     })
 }
 
-async fn cluster_metrics(
-    topology: &ClusterClient,
-    health: &SharedHealth,
-    local_node_id: &str,
-    store: &SharedStore,
-    metrics: &SharedMetrics,
-) -> Vec<serde_json::Value> {
-    let health = health.lock().await.clone();
-    let local_store = store.lock().await;
-    let local_metrics = metrics_payload(&local_store, metrics.snapshot());
-    drop(local_store);
-    let mut nodes = Vec::with_capacity(topology.nodes().len());
-    for node in topology.nodes() {
-        let node_health = health.get(&node.id).copied().unwrap_or(NodeHealth {
-            failures: 0,
-            state: NodeState::Starting,
-        });
-        let node_metrics = if node.id == local_node_id {
-            Some(local_metrics.clone())
+async fn cluster_metrics(dashboard: &Dashboard) -> Vec<serde_json::Value> {
+    let health = dashboard.health.lock().await.clone();
+    let store = dashboard.store.lock().await;
+    let local_metrics = metrics_payload(&store, dashboard.metrics.snapshot());
+    let local_node_id = store.node_id().to_string();
+    drop(store);
+
+    let mut probes = JoinSet::new();
+    let mut metrics = vec![None; dashboard.topology.nodes().len()];
+    for (index, node) in dashboard.topology.nodes().iter().enumerate() {
+        if node.id == local_node_id {
+            metrics[index] = Some(local_metrics.clone());
         } else {
-            fetch_remote_metrics(&node.address).await
-        };
-        nodes.push(json!({
-            "id": node.id,
-            "address": node.address,
-            "status": node_health.state.as_str(),
-            "failure_count": node_health.failures,
-            "metrics": node_metrics,
-        }));
+            let address = default_dashboard_addr(&node.address);
+            let expected_id = node.id.clone();
+            probes.spawn(async move {
+                let remote = get_http_json(&address, "/api/metrics")
+                    .await
+                    .filter(|payload| payload["node"]["id"] == expected_id);
+                (index, remote)
+            });
+        }
     }
-    nodes
-}
-
-async fn fetch_remote_metrics(cache_address: &str) -> Option<serde_json::Value> {
-    let dashboard_address = default_dashboard_addr(cache_address);
-    let result = timeout(Duration::from_millis(500), async {
-        let mut stream = TcpStream::connect(dashboard_address).await?;
-        stream
-            .write_all(b"GET /api/metrics HTTP/1.1\r\nHost: cachex\r\nConnection: close\r\n\r\n")
-            .await?;
-        let mut response = Vec::new();
-        stream.read_to_end(&mut response).await?;
-        let body = response
-            .windows(4)
-            .position(|window| window == b"\r\n\r\n")
-            .map(|position| &response[position + 4..])
-            .ok_or_else(|| std::io::Error::other("invalid metrics response"))?;
-        serde_json::from_slice(body).map_err(std::io::Error::other)
-    })
-    .await;
-    result.ok().and_then(Result::ok)
-}
-
-async fn managed_server_status(servers: &SharedManagedServers) -> Vec<serde_json::Value> {
-    let mut servers = servers.lock().await;
-    servers.retain(|_, server| server.child.try_wait().ok().flatten().is_none());
-    servers
+    while let Some(result) = probes.join_next().await {
+        if let Ok((index, remote)) = result {
+            metrics[index] = remote;
+        }
+    }
+    dashboard
+        .topology
+        .nodes()
         .iter()
-        .map(|(node_id, server)| {
+        .zip(metrics)
+        .map(|(node, node_metrics)| {
+            let node_health = health.get(&node.id).copied().unwrap_or(NodeHealth {
+                failures: 0,
+                state: NodeState::Starting,
+            });
             json!({
-                "node_id": node_id,
-                "pid": server.child.id(),
-                "address": server.address,
-                "dashboard_address": server.dashboard_address,
-                "replication_factor": server.replication_factor,
-                "nodes": server.nodes,
-                "status": "running",
+                "id": node.id,
+                "address": node.address,
+                "status": node_health.state.as_str(),
+                "failure_count": node_health.failures,
+                "metrics": node_metrics,
             })
         })
         .collect()
 }
 
-async fn start_managed_server(
-    body: &str,
-    servers: &SharedManagedServers,
-) -> Result<serde_json::Value, String> {
-    let payload: serde_json::Value =
-        serde_json::from_str(body).map_err(|error| error.to_string())?;
-    let node_id = required_text(&payload, "node_id")?.to_string();
-    let address = required_text(&payload, "address")?.to_string();
-    let dashboard_address = required_text(&payload, "dashboard_address")?.to_string();
-    let aof_path = required_text(&payload, "aof_path")?.to_string();
-    let nodes = required_text(&payload, "nodes")?;
-    let partitioner = payload
-        .get("partitioner")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("consistent");
-    if partitioner_from_env(partitioner).is_err() {
-        return Err("partitioner must be consistent or modulo".into());
-    }
-    let replication_factor = payload
-        .get("replication_factor")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(1)
-        .clamp(1, 2);
-    let capacity = payload
-        .get("capacity")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(DEFAULT_CAPACITY as u64);
-    let heartbeat_interval_ms = payload
-        .get("heartbeat_interval_ms")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(1000);
-
-    let mut parsed_nodes = parse_nodes(nodes).map_err(|error| error.to_string())?;
-    if !parsed_nodes
-        .iter()
-        .any(|node| node.id == node_id && node.address == address)
-    {
-        return Err("nodes must include the selected node_id and address".into());
-    }
-
-    let mut servers = servers.lock().await;
-    if servers.contains_key(&node_id) {
-        return Err(format!("managed server '{node_id}' is already running"));
-    }
-    for (managed_id, server) in servers.iter() {
-        if let Some(node) = parsed_nodes.iter().find(|node| node.id == *managed_id) {
-            if node.address != server.address {
-                return Err(format!(
-                    "topology address for managed node '{managed_id}' must be {}",
-                    server.address
-                ));
-            }
-        } else {
-            parsed_nodes.push(Node {
-                id: managed_id.clone(),
-                address: server.address.clone(),
-            });
+async fn get_http_json(address: &str, path: &str) -> Option<serde_json::Value> {
+    timeout(Duration::from_millis(500), async {
+        let mut stream = TcpStream::connect(address).await.ok()?;
+        let request = format!("GET {path} HTTP/1.1\r\nHost: cachex\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.ok()?;
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.ok()?;
+        if !response.starts_with(b"HTTP/1.1 200 ") {
+            return None;
         }
-    }
-    let nodes_arg = parsed_nodes
-        .iter()
-        .map(|node| format!("{}={}", node.id, node.address))
-        .collect::<Vec<_>>()
-        .join(",");
-    if replication_factor as usize > parsed_nodes.len() {
-        return Err(format!(
-            "replication factor {replication_factor} needs at least {replication_factor} nodes in the cluster topology (got {})",
-            parsed_nodes.len()
-        ));
-    }
-    for (label, address) in [
-        ("cache", address.as_str()),
-        ("dashboard", dashboard_address.as_str()),
-    ] {
-        let probe = TcpListener::bind(address).await.map_err(|error| {
-            format!("cannot start {node_id}: {label} address {address} is unavailable: {error}")
-        })?;
-        drop(probe);
-    }
-    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-    let mut child = ProcessCommand::new(executable)
-        .args([
-            "--node-id",
-            &node_id,
-            "--addr",
-            &address,
-            "--aof-path",
-            &aof_path,
-            "--dashboard-addr",
-            &dashboard_address,
-            "--nodes",
-            &nodes_arg,
-            "--partitioner",
-            partitioner,
-            "--replication-factor",
-            &replication_factor.to_string(),
-            "--capacity",
-            &capacity.to_string(),
-            "--heartbeat-interval-ms",
-            &heartbeat_interval_ms.to_string(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|error| format!("failed to start server: {error}"))?;
-    let pid = child.id();
-    if let Err(error) = wait_for_server_ready(&mut child, &dashboard_address).await {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error);
-    }
-    servers.insert(
-        node_id.clone(),
-        ManagedServer {
-            child,
-            address: address.clone(),
-            dashboard_address: dashboard_address.clone(),
-            replication_factor: replication_factor as usize,
-            nodes: nodes_arg.clone(),
-        },
-    );
-    Ok(json!({
-        "node_id": node_id,
-        "pid": pid,
-        "address": address,
-        "dashboard_address": dashboard_address,
-        "replication_factor": replication_factor,
-        "nodes": nodes_arg,
-        "status": "starting",
-    }))
+        let position = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")?;
+        serde_json::from_slice(&response[position + 4..]).ok()
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
-async fn wait_for_server_ready(child: &mut Child, dashboard_address: &str) -> Result<(), String> {
-    for _ in 0..30 {
-        if let Some(status) = child
-            .try_wait()
-            .map_err(|error| format!("failed to check server startup: {error}"))?
-        {
-            return Err(format!(
-                "server exited during startup ({status}); check for a cache or dashboard address conflict"
-            ));
-        }
-        if let Ok(Ok(mut stream)) = timeout(
-            Duration::from_millis(150),
-            TcpStream::connect(dashboard_address),
-        )
-        .await
-        {
-            let _ = stream
-                .write_all(b"GET /api/health HTTP/1.1\r\nHost: cachex\r\nConnection: close\r\n\r\n")
-                .await;
-            let mut response = Vec::new();
-            if timeout(
-                Duration::from_millis(150),
-                stream.read_to_end(&mut response),
-            )
-            .await
-            .is_ok()
-                && response.starts_with(b"HTTP/1.1 200")
-            {
-                return Ok(());
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    Err("server did not become ready within 3 seconds".into())
-}
-
-async fn stop_managed_server(
-    body: &str,
-    servers: &SharedManagedServers,
-) -> Result<serde_json::Value, String> {
-    let payload: serde_json::Value =
-        serde_json::from_str(body).map_err(|error| error.to_string())?;
-    let node_id = required_text(&payload, "node_id")?;
-    let mut servers = servers.lock().await;
-    let mut server = servers
-        .remove(node_id)
-        .ok_or_else(|| format!("managed server '{node_id}' was not found"))?;
-    server
-        .child
-        .kill()
-        .map_err(|error| format!("failed to stop server '{node_id}': {error}"))?;
-    let _ = server.child.wait();
-    Ok(json!({"node_id": node_id, "status": "stopped"}))
-}
-
-fn required_text<'a>(payload: &'a serde_json::Value, field: &str) -> Result<&'a str, String> {
-    payload
-        .get(field)
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| format!("{field} is required"))
-}
-
-fn command_route(
-    command: &Command,
-    topology: &ClusterClient,
-    replication_factor: usize,
-) -> serde_json::Value {
+fn command_route(command: &Command, topology: &ClusterClient) -> serde_json::Value {
     let Some(key) = (match command {
         Command::Get { key } | Command::Set { key, .. } | Command::Delete { key } => Some(key),
         _ => None,
@@ -882,11 +700,11 @@ fn command_route(
         return json!({});
     };
     let replicas = topology
-        .replica_nodes_for_key(key, replication_factor)
+        .placement_for_key(key)
         .iter()
         .map(|node| json!({"id": node.id, "address": node.address}))
         .collect::<Vec<_>>();
-    let primary = replicas.first().cloned().unwrap_or_else(|| json!(null));
+    let primary = replicas.first().cloned().unwrap_or(serde_json::Value::Null);
     let replica_nodes = replicas.iter().skip(1).cloned().collect::<Vec<_>>();
     json!({
         "key": key,
@@ -983,9 +801,11 @@ async fn write_http_response(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let reason = match status {
         200 => "OK",
+        201 => "Created",
         204 => "No Content",
         400 => "Bad Request",
         404 => "Not Found",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     let response = format!(
@@ -1000,58 +820,26 @@ async fn write_http_response(
 fn spawn_heartbeat(topology: Arc<ClusterClient>, interval_ms: u64, health: SharedHealth) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let probe_timeout = Duration::from_millis((interval_ms / 2).max(100));
         loop {
             ticker.tick().await;
-            for node in topology.nodes() {
-                let expected_node_id = node.id.clone();
-                let result = timeout(Duration::from_millis((interval_ms / 2).max(100)), async {
-                    let mut stream = TcpStream::connect(&node.address).await?;
-                    write_framed(&mut stream, &Command::Info)
-                        .await
-                        .map_err(|e| std::io::Error::other(e.to_string()))?;
-                    let response: Response = read_framed(&mut stream)
-                        .await
-                        .map_err(|e| std::io::Error::other(e.to_string()))?;
-                    match response {
-                        Response::Info { node_id, .. } if node_id == expected_node_id => Ok(()),
-                        Response::Info { node_id, .. } => Err(std::io::Error::other(format!(
-                            "expected node {}, received {}",
-                            expected_node_id, node_id
-                        ))),
-                        _ => Err(std::io::Error::other(
-                            "heartbeat returned an invalid response",
-                        )),
-                    }
-                })
-                .await;
-                if !matches!(result, Ok(Ok(()))) {
-                    let mut health = health.lock().await;
-                    let entry = health.entry(node.id.clone()).or_insert(NodeHealth {
-                        failures: 0,
-                        state: NodeState::Starting,
-                    });
-                    entry.failures += 1;
-                    if entry.failures == 1 {
-                        entry.state = NodeState::Suspect;
-                        eprintln!("heartbeat: node {} SUSPECT", node.id);
-                    }
-                    if entry.failures >= 3 && !matches!(entry.state, NodeState::Dead) {
-                        entry.state = NodeState::Dead;
-                        eprintln!("heartbeat: node {} DEAD", node.id);
-                    }
-                } else {
-                    let mut health = health.lock().await;
-                    let entry = health.entry(node.id.clone()).or_insert(NodeHealth {
-                        failures: 0,
-                        state: NodeState::Starting,
-                    });
-                    if !matches!(entry.state, NodeState::Starting | NodeState::Healthy) {
-                        eprintln!("heartbeat: node {} RECOVERED", node.id);
-                    }
-                    *entry = NodeHealth {
-                        failures: 0,
-                        state: NodeState::Healthy,
-                    };
+            let mut probes = JoinSet::new();
+            for node in topology.nodes().iter().cloned() {
+                probes.spawn(async move {
+                    let response = timeout(probe_timeout, async {
+                        let mut stream = TcpStream::connect(&node.address).await.ok()?;
+                        write_framed(&mut stream, &Command::Info).await.ok()?;
+                        read_framed::<Response>(&mut stream).await.ok()
+                    }).await;
+                    let healthy = matches!(response, Ok(Some(Response::Info { node_id, .. })) if node_id == node.id);
+                    (node.id, healthy)
+                });
+            }
+            while let Some(Ok((node_id, healthy))) = probes.join_next().await {
+                let mut health = health.lock().await;
+                if let Some(entry) = health.get_mut(&node_id) {
+                    entry.record_probe(&node_id, healthy);
                 }
             }
         }
@@ -1061,10 +849,8 @@ fn spawn_heartbeat(topology: Arc<ClusterClient>, interval_ms: u64, health: Share
 async fn handle_connection(
     mut stream: TcpStream,
     peer: SocketAddr,
-    store: SharedStore,
-    topology: Arc<ClusterClient>,
-    metrics: SharedMetrics,
-    replication_factor: usize,
+    dashboard: &Dashboard,
+    mutation_locks: &MutationLocks,
 ) -> Result<(), Box<dyn std::error::Error>> {
     loop {
         let command: Command = match read_framed(&mut stream).await {
@@ -1088,8 +874,21 @@ async fn handle_connection(
         }
         let metric_command = command.clone();
         let started = Instant::now();
-        let response = execute(command, &store, &topology, replication_factor).await;
-        metrics.record(
+        let response = {
+            // Keep same-key writes from reaching replicas in different orders.
+            // Replica commands bypass this lock so fan-out can complete.
+            let _mutation = match &command {
+                Command::Set { key, .. } | Command::Delete { key }
+                    if dashboard.topology.replication_factor() > 1 =>
+                {
+                    let index = stable_hash(key) as usize % mutation_locks.len();
+                    Some(mutation_locks[index].lock().await)
+                }
+                _ => None,
+            };
+            execute(command, &dashboard.store, &dashboard.topology).await
+        };
+        dashboard.metrics.record(
             &metric_command,
             &response,
             started.elapsed().as_micros() as u64,
@@ -1112,12 +911,7 @@ fn command_name(command: &Command) -> &'static str {
     }
 }
 
-async fn execute(
-    command: Command,
-    store: &SharedStore,
-    topology: &ClusterClient,
-    replication_factor: usize,
-) -> Response {
+async fn execute(command: Command, store: &SharedStore, topology: &ClusterClient) -> Response {
     match command {
         Command::Get { key } => Response::Value(store.lock().await.get(&key)),
         Command::Set {
@@ -1134,7 +928,6 @@ async fn execute(
             replicate(
                 topology,
                 &key,
-                replication_factor,
                 &local_node_id,
                 Command::ReplicateSet {
                     key: key.clone(),
@@ -1151,7 +944,6 @@ async fn execute(
                 replicate(
                     topology,
                     &key,
-                    replication_factor,
                     &local_node_id,
                     Command::ReplicateDelete { key: key.clone() },
                 )
@@ -1190,31 +982,33 @@ async fn execute(
     }
 }
 
-async fn replicate(
-    topology: &ClusterClient,
-    key: &str,
-    replication_factor: usize,
-    local_node_id: &str,
-    command: Command,
-) {
-    for node in topology
-        .replica_nodes_for_key(key, replication_factor)
+async fn replicate(topology: &ClusterClient, key: &str, local_node_id: &str, command: Command) {
+    if topology.nodes().len() == 1 {
+        return;
+    }
+    let placement = topology.placement_for_key(key);
+    let command = Arc::new(command);
+    let mut requests = JoinSet::new();
+    for node in placement
         .into_iter()
         .filter(|node| node.id != local_node_id)
+        .cloned()
     {
-        let result = timeout(Duration::from_secs(2), async {
-            let mut stream = TcpStream::connect(&node.address).await?;
-            write_framed(&mut stream, &command)
-                .await
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-            let _: Response = read_framed(&mut stream)
-                .await
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-            Ok::<(), std::io::Error>(())
-        })
-        .await;
-        if result.is_err() {
-            eprintln!("replication: failed to reach {}", node.id);
-        }
+        let command = Arc::clone(&command);
+        requests.spawn(async move {
+            let result = timeout(Duration::from_secs(2), async {
+                let mut stream = TcpStream::connect(&node.address).await.ok()?;
+                write_framed(&mut stream, command.as_ref()).await.ok()?;
+                read_framed::<Response>(&mut stream).await.ok()
+            })
+            .await;
+            if !matches!(result, Ok(Some(Response::Ok))) {
+                eprintln!(
+                    "replication: node {} did not acknowledge the write",
+                    node.id
+                );
+            }
+        });
     }
+    while requests.join_next().await.is_some() {}
 }

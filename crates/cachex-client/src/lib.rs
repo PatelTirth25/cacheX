@@ -19,6 +19,13 @@ pub enum PartitionerKind {
 }
 
 impl PartitionerKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Modulo => "modulo",
+            Self::Consistent => "consistent",
+        }
+    }
+
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "modulo" => Some(Self::Modulo),
@@ -154,13 +161,16 @@ impl ClusterClient {
             PartitionerKind::Consistent => Box::new(ConsistentHashPartitioner::new(&nodes)?),
         };
         Ok(Self {
-            replication_factor: replication_factor.clamp(1, 2).min(nodes.len()),
+            replication_factor: replication_factor.clamp(1, nodes.len()),
             nodes,
             partitioner,
         })
     }
     pub fn nodes(&self) -> &[Node] {
         &self.nodes
+    }
+    pub fn replication_factor(&self) -> usize {
+        self.replication_factor
     }
     pub fn node_for_key(&self, key: &str) -> &Node {
         let node_id = self.partitioner.node_id(key);
@@ -178,6 +188,9 @@ impl ClusterClient {
             .take(factor)
             .collect()
     }
+    pub fn placement_for_key(&self, key: &str) -> Vec<&Node> {
+        self.replica_nodes_for_key(key, self.replication_factor)
+    }
     pub async fn execute(&self, command: Command) -> Result<Response, ClientError> {
         let key = match &command {
             Command::Get { key } | Command::Set { key, .. } | Command::Delete { key } => {
@@ -190,13 +203,18 @@ impl ClusterClient {
             | Command::Heartbeat => None,
         };
         let candidates: Vec<&Node> = match key {
-            Some(key) => self.replica_nodes_for_key(key, self.replication_factor),
+            Some(key) => self.placement_for_key(key),
             None => vec![&self.nodes[0]],
         };
         let mut last_error = None;
         let mut saw_get_miss = false;
+        // A mutation's server can spend up to two seconds waiting on replica acknowledgments.
+        let request_timeout = match command {
+            Command::Set { .. } | Command::Delete { .. } => Duration::from_secs(3),
+            _ => Duration::from_secs(2),
+        };
         for node in candidates {
-            let result = timeout(Duration::from_secs(2), async {
+            let result = timeout(request_timeout, async {
                 let mut stream = TcpStream::connect(&node.address).await?;
                 write_framed(&mut stream, &command)
                     .await
@@ -227,6 +245,15 @@ impl ClusterClient {
         }
         Err(last_error.unwrap_or_else(|| ClientError::Protocol("no candidate nodes".into())))
     }
+}
+
+pub fn validate_replication_factor(factor: usize, node_count: usize) -> Result<(), ClientError> {
+    if !(1..=node_count).contains(&factor) {
+        return Err(ClientError::InvalidTopology(format!(
+            "replication factor must be between 1 and {node_count} (got {factor})"
+        )));
+    }
+    Ok(())
 }
 
 pub fn parse_nodes(input: &str) -> Result<Vec<Node>, ClientError> {
@@ -387,14 +414,19 @@ mod tests {
     }
 
     #[test]
-    fn replication_candidates_are_primary_then_next_node() {
+    fn replication_candidates_wrap_from_primary_in_topology_order() {
+        let nodes = nodes(4);
         let client =
-            ClusterClient::new_with_replication_factor(nodes(3), PartitionerKind::Modulo, 2)
+            ClusterClient::new_with_replication_factor(nodes.clone(), PartitionerKind::Modulo, 3)
                 .unwrap();
-        let candidates = client.replica_nodes_for_key("key-1", 2);
-        assert_eq!(candidates.len(), 2);
-        assert_eq!(candidates[0], client.node_for_key("key-1"));
-        assert_ne!(candidates[0].id, candidates[1].id);
+        let key = (0..)
+            .map(|i| format!("key-{i}"))
+            .find(|key| client.node_for_key(key) == &nodes[3])
+            .unwrap();
+        assert_eq!(
+            client.placement_for_key(&key),
+            vec![&nodes[3], &nodes[0], &nodes[1]]
+        );
     }
 
     #[test]
@@ -402,6 +434,6 @@ mod tests {
         let client =
             ClusterClient::new_with_replication_factor(nodes(1), PartitionerKind::Modulo, 2)
                 .unwrap();
-        assert_eq!(client.replica_nodes_for_key("key", 2).len(), 1);
+        assert_eq!(client.placement_for_key("key").len(), 1);
     }
 }

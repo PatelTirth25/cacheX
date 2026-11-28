@@ -40,10 +40,41 @@ exit
 Expected values include `PONG`, `VALUE Alice`, `OK`, and `(nil)` after the
 delete.
 
-## Two-node Phase 4 cluster
+## Start a cluster from the dashboard
 
-Use the same topology and partitioner for both servers. The replication
-factor is `2` for primary plus one replica.
+Start the standalone supervisor from the repository root. If it already
+manages a cluster, stop those members first or reuse their exact launch settings.
+
+```powershell
+cargo run -p cachex-server -- --manager-only --dashboard-addr 127.0.0.1:7600
+```
+
+In a separate terminal, run `npm run dev` from the `dashboard` directory.
+Open `http://localhost:5173`, connect to `http://127.0.0.1:7600`, and open
+**Server manager**. Set **Server count** to `4` and **Copies per key** to `3`,
+then click **Start cluster**. With the default addresses, the supervisor starts
+`node-1` through `node-4` on TCP ports 7000–7003 and dashboard ports 8000–8003.
+It gives all four processes the same ordered topology and writes a separate AOF
+for each node under `cachex-cluster/`.
+
+Connect the CLI using the same topology, partitioner, and copy count.
+
+```powershell
+cargo run -p cachex-cli -- --nodes "node-1=127.0.0.1:7000,node-2=127.0.0.1:7001,node-3=127.0.0.1:7002,node-4=127.0.0.1:7003" --partitioner consistent --replication-factor 3
+```
+
+Use **Stop** next to a managed server to take it offline. Submit the same
+cluster settings again to restart stopped members with their existing AOFs.
+The configured topology stays fixed during a run. Restarted members recover
+their own persisted data. They receive new mutations once they are back online.
+Use a separate data directory for a different topology or partitioner.
+
+## Start cluster members manually
+
+Use the same ordered `--nodes` list, partitioner, and replication factor for every
+server and cluster client. The factor counts the primary copy and can be any
+integer from `1` through the number of servers. Start one process per member
+with a unique address and AOF path. This example uses two servers and two copies.
 
 Terminal 1, node A:
 
@@ -106,40 +137,15 @@ Open `http://localhost:5173`. For the two-node commands above, enter
 The dashboard reads live overview data from the selected node and can issue
 GET, SET, and DELETE operations through `/api/command`.
 
-### Start the dashboard without a cache server
+### Start one server from the dashboard
 
-Start the standalone supervisor API in one terminal:
+With **Server count** set to `1`, the manager can launch a standalone server
+or start an offline member of a previously configured cluster. To start a
+cluster member, enter the shared ordered topology and the member's own
+addresses and AOF path.
 
-```powershell
-cargo run -p cachex-server -- --manager-only --dashboard-addr 127.0.0.1:7600
-```
-
-Open the React dashboard and connect it to `http://127.0.0.1:7600`. In
-**Server manager**, start `node-1`; the supervisor launches and manages it.
-The dashboard API remains available even if every cache node is stopped.
-
-### Start node B from the dashboard
-
-The dashboard can supervise additional local `cachex-server` processes. Start
-one bootstrap node manually first, then open the dashboard's **Server manager**
-tab. The default form is ready for a second node; verify the addresses and
-click **Start node-b**.
-
-The manager starts the child with the equivalent configuration:
-
-```text
-node ID:              node-b
-cache address:        127.0.0.1:7002
-dashboard address:    127.0.0.1:7602
-AOF path:             node-b.aof
-cluster nodes:        node-a=127.0.0.1:7001,node-b=127.0.0.1:7002
-partitioner:          consistent
-replication factor:   2
-```
-
-The managed-process list shows its PID and addresses. Use **Stop** there to
-terminate a node started by that dashboard. This supervisor is intended for a
-local dashboard; do not expose the dashboard API to an untrusted network.
+Keep the supervisor bound to a local address. Its dashboard API remains
+available when all cache servers are stopped.
 
 ## Failure detection and rerouting
 

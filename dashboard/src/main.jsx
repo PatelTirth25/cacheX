@@ -12,11 +12,13 @@ const initialOverview = {
 }
 
 const initialServerForm = {
+  server_count: '1',
   node_id: 'node-1',
   address: '127.0.0.1:7000',
-  dashboard_address: '127.0.0.1:7601',
+  dashboard_address: '127.0.0.1:8000',
   aof_path: 'node-1.aof',
-  nodes: 'node-1=127.0.0.1:7000',
+  data_dir: 'cachex-cluster',
+  nodes: '',
   partitioner: 'consistent',
   replication_factor: '1',
   capacity: '10000',
@@ -82,6 +84,7 @@ function App() {
   const [telemetry, setTelemetry] = useState(initialMetrics)
   const [metricHistory, setMetricHistory] = useState([])
   const [clusterMetrics, setClusterMetrics] = useState([])
+  const startingCluster = Number(serverForm.server_count) > 1
 
   const fetchOverview = useCallback(async () => {
     setLoading(true)
@@ -89,7 +92,7 @@ function App() {
       const managerBase = apiBase.replace(/\/$/, '')
       let managed = []
       try {
-        const managedResponse = await fetch(`${managerBase}/api/servers`)
+        const managedResponse = await fetch(`${managerBase}/api/servers`, { signal: AbortSignal.timeout(2000) })
         if (managedResponse.ok) managed = (await managedResponse.json()).servers || []
       } catch { /* A directly connected cache node can still provide its own overview. */ }
       setServers(managed)
@@ -98,58 +101,27 @@ function App() {
         ...managed.map((server) => `http://${server.dashboard_address}`),
         managerBase,
       ])]
-      const activeOverviews = []
       for (const endpoint of candidates) {
         try {
-          const response = await fetch(`${endpoint}/api/overview`)
+          const response = await fetch(`${endpoint}/api/overview`, { signal: AbortSignal.timeout(2000) })
           if (!response.ok) continue
           const next = await response.json()
-          if (next.node?.id !== 'dashboard-manager') activeOverviews.push({ endpoint, overview: next })
-        } catch { /* Try the next active node. */ }
-      }
-      if (activeOverviews.length === 0) {
-        const response = await fetch(`${managerBase}/api/overview`)
-        if (response.ok && (await response.json()).node?.id === 'dashboard-manager') {
-          setOverview(initialOverview)
-          setDataApiBase(null)
+          const managerOnly = next.node?.id === 'dashboard-manager'
+          setOverview(managerOnly ? initialOverview : next)
+          setDataApiBase(managerOnly ? null : endpoint)
           setConnected(true)
           setConnectedEndpoint(managerBase)
           setLastUpdated(new Date())
           return
-        }
-        throw new Error('No active CacheX node is reachable')
+        } catch { /* Try the next active node. */ }
       }
-      activeOverviews.sort((left, right) => right.overview.nodes.length - left.overview.nodes.length)
-      const primary = activeOverviews[0]
-      const nodes = new Map()
-      activeOverviews.forEach(({ overview: nodeOverview }) => {
-        nodeOverview.nodes.forEach((node) => nodes.set(node.id, { ...nodes.get(node.id), ...node }))
-        nodes.set(nodeOverview.node.id, {
-          ...nodes.get(nodeOverview.node.id), id: nodeOverview.node.id,
-          address: nodeOverview.node.address, status: 'healthy', local: nodeOverview.node.id === primary.overview.node.id,
-        })
-      })
-      setOverview({ ...primary.overview, nodes: [...nodes.values()] })
-      setDataApiBase(primary.endpoint)
-      setConnected(true)
-      setConnectedEndpoint(managerBase)
-      setLastUpdated(new Date())
+      throw new Error('No active CacheX node is reachable')
     } catch (error) {
       setConnected(false)
       setConnectedEndpoint(null)
       setDataApiBase(null)
     } finally {
       setLoading(false)
-    }
-  }, [apiBase])
-
-  const fetchServers = useCallback(async () => {
-    try {
-      const response = await fetch(`${apiBase.replace(/\/$/, '')}/api/servers`)
-      if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      setServers((await response.json()).servers || [])
-    } catch {
-      setServers([])
     }
   }, [apiBase])
 
@@ -164,35 +136,50 @@ function App() {
     } catch {
       // Overview connectivity owns the connection indicator; metrics can briefly lag.
     }
-  }, [apiBase, dataApiBase])
+  }, [dataApiBase])
 
   const fetchClusterMetrics = useCallback(async () => {
     if (!dataApiBase) return
     try {
       const response = await fetch(`${dataApiBase.replace(/\/$/, '')}/api/cluster-metrics`)
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      setClusterMetrics((await response.json()).nodes || [])
+      const { nodes = [] } = await response.json()
+      const endpoints = new Map(servers.map((server) => [server.node_id, server.dashboard_address]))
+      const rows = await Promise.all(nodes.map(async (node) => {
+        const endpoint = endpoints.get(node.id)
+        if (node.metrics || !endpoint) return node
+        try {
+          const remote = await fetch(`http://${endpoint}/api/metrics`, { signal: AbortSignal.timeout(1000) })
+          if (remote.ok) {
+            const metrics = await remote.json()
+            if (metrics.node?.id === node.id) return { ...node, metrics }
+          }
+        } catch { /* Keep the node visible while its metrics are unavailable. */ }
+        return node
+      }))
+      setClusterMetrics(rows)
     } catch {
       setClusterMetrics([])
     }
-  }, [apiBase, dataApiBase])
+  }, [dataApiBase, servers])
 
   useEffect(() => {
     fetchOverview()
-    fetchServers()
-    fetchMetrics()
-    fetchClusterMetrics()
     const timer = setInterval(fetchOverview, 5000)
-    const serverTimer = setInterval(fetchServers, 3000)
+    return () => clearInterval(timer)
+  }, [fetchOverview])
+
+  useEffect(() => {
+    fetchMetrics()
     const metricsTimer = setInterval(fetchMetrics, 1000)
+    return () => clearInterval(metricsTimer)
+  }, [fetchMetrics])
+
+  useEffect(() => {
+    fetchClusterMetrics()
     const clusterMetricsTimer = setInterval(fetchClusterMetrics, 5000)
-    return () => {
-      clearInterval(timer)
-      clearInterval(serverTimer)
-      clearInterval(metricsTimer)
-      clearInterval(clusterMetricsTimer)
-    }
-  }, [fetchOverview, fetchServers, fetchMetrics, fetchClusterMetrics])
+    return () => clearInterval(clusterMetricsTimer)
+  }, [fetchClusterMetrics])
 
   const metrics = useMemo(() => [
     { label: 'Nodes', value: `${overview.nodes.filter((node) => node.status === 'healthy').length} / ${overview.nodes.length || '—'}`, note: overview.nodes.some((node) => node.status !== 'healthy') ? 'degraded' : 'all healthy', tone: overview.nodes.some((node) => node.status !== 'healthy') ? 'red' : 'green' },
@@ -248,17 +235,14 @@ function App() {
   function updateServerField(event) {
     const { name, value: fieldValue } = event.target
     if (name === 'node_id') {
-      const cachePort = 7000 + servers.length
-      const dashboardPort = 7601 + servers.length
-      const clusterNodes = new Map(servers.map((server) => [server.node_id, server.address]))
-      if (fieldValue.trim()) clusterNodes.set(fieldValue.trim(), `127.0.0.1:${cachePort}`)
       setServerForm((form) => ({
         ...form,
         node_id: fieldValue,
-        address: `127.0.0.1:${cachePort}`,
-        dashboard_address: `127.0.0.1:${dashboardPort}`,
+        address: overview.nodes.find((node) => node.id === fieldValue.trim())?.address || form.address,
         aof_path: `${fieldValue.trim() || 'node'}.aof`,
-        nodes: [...clusterNodes].map(([id, address]) => `${id}=${address}`).join(','),
+        nodes: overview.nodes.length ? overview.nodes.map(({ id, address }) => `${id}=${address}`).join(',') : form.nodes,
+        partitioner: overview.nodes.length ? overview.partitioner : form.partitioner,
+        replication_factor: overview.nodes.length ? String(overview.replication_factor) : form.replication_factor,
       }))
       return
     }
@@ -269,35 +253,33 @@ function App() {
     event.preventDefault()
     setServerLoading(true)
     try {
-      const reusedAddress = servers.find((server) => server.address === serverForm.address.trim())
-      if (reusedAddress) throw new Error(`Cache address ${serverForm.address} is already used by ${reusedAddress.node_id}. Change the node ID or choose a free cache address.`)
-      const reusedDashboard = servers.find((server) => server.dashboard_address === serverForm.dashboard_address.trim())
-      if (reusedDashboard) throw new Error(`Dashboard address ${serverForm.dashboard_address} is already used by ${reusedDashboard.node_id}. Choose a free dashboard address.`)
-      const clusterNodes = new Map(serverForm.nodes.split(',').flatMap((entry) => {
-        const [id, address] = entry.split('=')
-        return id?.trim() && address?.trim() ? [[id.trim(), address.trim()]] : []
-      }))
-      servers.forEach((server) => {
-        if (!clusterNodes.has(server.node_id)) clusterNodes.set(server.node_id, server.address)
-      })
-      clusterNodes.set(serverForm.node_id.trim(), serverForm.address.trim())
-      const topologyNodes = [...clusterNodes].map(([id, address]) => `${id}=${address}`).join(',')
-      const response = await fetch(`${apiBase.replace(/\/$/, '')}/api/servers/start`, {
+      const { address, dashboard_address, partitioner, replication_factor, capacity, heartbeat_interval_ms } = serverForm
+      const payload = {
+        address: address.trim(),
+        dashboard_address: dashboard_address.trim(),
+        partitioner,
+        replication_factor: Number(replication_factor),
+        capacity: Number(capacity),
+        heartbeat_interval_ms: Number(heartbeat_interval_ms),
+      }
+      if (startingCluster) {
+        payload.server_count = Number(serverForm.server_count)
+        payload.data_dir = serverForm.data_dir.trim()
+      } else {
+        payload.node_id = serverForm.node_id.trim()
+        payload.aof_path = serverForm.aof_path.trim()
+        payload.nodes = serverForm.nodes.trim() || `${payload.node_id}=${payload.address}`
+      }
+      const action = startingCluster ? 'start-cluster' : 'start'
+      const response = await fetch(`${apiBase.replace(/\/$/, '')}/api/servers/${action}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...serverForm,
-          nodes: topologyNodes,
-          replication_factor: Number(serverForm.replication_factor),
-          capacity: Number(serverForm.capacity),
-          heartbeat_interval_ms: Number(serverForm.heartbeat_interval_ms),
-        }),
+        body: JSON.stringify(payload),
       })
       const data = await response.json()
       if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`)
-      setResult(`Started ${data.server.node_id} (PID ${data.server.pid})`)
-      fetchServers()
-      window.setTimeout(fetchOverview, 1000)
+      setResult(startingCluster ? `${data.servers.length} cache servers running` : `Started ${data.server.node_id} (PID ${data.server.pid})`)
+      fetchOverview()
     } catch (error) {
       setResult(`Server start failed: ${error.message}`)
     } finally {
@@ -315,7 +297,6 @@ function App() {
       const data = await response.json()
       if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`)
       setResult(`Stopped ${data.server.node_id}`)
-      fetchServers()
       fetchOverview()
     } catch (error) {
       setResult(`Server stop failed: ${error.message}`)
@@ -354,7 +335,42 @@ function App() {
 
         {activeView === 'nodes' && <NodeTable nodes={overview.nodes} localNode={overview.node} />}
 
-        {activeView === 'servers' && <section className="panel full-panel"><div className="panel-heading"><div><p className="kicker">LOCAL SUPERVISOR</p><h3>Start a CacheX server</h3></div><span className="live-pill"><span className="status-dot live"></span>{servers.length} managed</span></div><p className="section-copy">Connect to a standalone CacheX supervisor to start your first server, or use a running server dashboard API to manage additional nodes.</p><form className="server-form" onSubmit={startServer}><div className="server-form-grid"><label>Node ID<input name="node_id" value={serverForm.node_id} onChange={updateServerField} placeholder="node-b" /></label><label>Cache address (client TCP)<input name="address" value={serverForm.address} onChange={updateServerField} placeholder="127.0.0.1:7002" /></label><label>Dashboard address (HTTP API)<input name="dashboard_address" value={serverForm.dashboard_address} onChange={updateServerField} placeholder="127.0.0.1:7602" /></label><label>AOF path<input name="aof_path" value={serverForm.aof_path} onChange={updateServerField} placeholder="node-b.aof" /></label><label className="server-form-wide">Cluster nodes<input name="nodes" value={serverForm.nodes} onChange={updateServerField} placeholder="node-a=127.0.0.1:7001,node-b=127.0.0.1:7002" /></label><label>Partitioner<select name="partitioner" value={serverForm.partitioner} onChange={updateServerField}><option value="consistent">Consistent hashing</option><option value="modulo">Modulo</option></select></label><label>Replication factor<input name="replication_factor" type="number" min="1" max="2" value={serverForm.replication_factor} onChange={updateServerField} /></label><label>Capacity<input name="capacity" type="number" min="1" value={serverForm.capacity} onChange={updateServerField} /></label><label>Heartbeat interval (ms)<input name="heartbeat_interval_ms" type="number" min="100" value={serverForm.heartbeat_interval_ms} onChange={updateServerField} /></label></div><p className="section-copy">Factor 1 stores one copy, so GET fails if the key owner is down even when another node is running. Factor 2 needs two nodes in the topology. Replication applies to new writes; it does not backfill keys already stored in an AOF.</p><button className="primary-button" disabled={serverLoading}>{serverLoading ? 'Starting…' : `Start ${serverForm.node_id || 'server'}`}</button>{result && activeView === 'servers' && <div className={result.includes('failed') ? 'result-box error' : 'result-box'}>{result}</div>}</form><div className="managed-server-list"><div className="panel-heading"><div><p className="kicker">CHILD PROCESSES</p><h3>Managed servers</h3></div></div>{servers.length === 0 ? <div className="empty-state"><span>＋</span><p>No child servers are managed by this dashboard yet.</p></div> : servers.map((server) => <div className="managed-server-row" key={server.node_id}><div><strong>{server.node_id}</strong><span className="mono">Cache {server.address} · API {server.dashboard_address} · RF {server.replication_factor} · topology {server.nodes}</span></div><span className="node-status healthy"><span className="status-dot live"></span>{server.status} · PID {server.pid}</span><button className="danger-button" type="button" onClick={() => stopServer(server.node_id)}>Stop</button></div>)}</div></section>}
+        {activeView === 'servers' && <section className="panel full-panel">
+          <div className="panel-heading"><h3>Launch cache servers</h3><span className="live-pill">{servers.length} running</span></div>
+          <form className="server-form" onSubmit={startServer}>
+            <div className="server-form-grid">
+              <label>Server count<input name="server_count" type="number" min="1" value={serverForm.server_count} onChange={updateServerField} required /></label>
+              {!startingCluster && <label>Node ID<input name="node_id" value={serverForm.node_id} onChange={updateServerField} required /></label>}
+              <label>{startingCluster ? 'First cache address' : 'Cache address (TCP)'}<input name="address" value={serverForm.address} onChange={updateServerField} required /></label>
+              <label>{startingCluster ? 'First dashboard address' : 'Dashboard address (HTTP)'}<input name="dashboard_address" value={serverForm.dashboard_address} onChange={updateServerField} required /></label>
+              {startingCluster ? (
+                <label className="server-form-wide">Data directory<input name="data_dir" value={serverForm.data_dir} onChange={updateServerField} required /></label>
+              ) : (<>
+                <label>AOF path<input name="aof_path" value={serverForm.aof_path} onChange={updateServerField} required /></label>
+                <label className="server-form-wide">Cluster nodes<input name="nodes" value={serverForm.nodes} onChange={updateServerField} placeholder="Optional for a standalone server" /></label>
+              </>)}
+              <label>Partitioner<select name="partitioner" value={serverForm.partitioner} onChange={updateServerField}><option value="consistent">Consistent hashing</option><option value="modulo">Modulo</option></select></label>
+              <label>Copies per key<input name="replication_factor" type="number" min="1" max={startingCluster ? serverForm.server_count : serverForm.nodes.trim().split(',').length} value={serverForm.replication_factor} onChange={updateServerField} required /></label>
+              <label>Capacity per server<input name="capacity" type="number" min="1" value={serverForm.capacity} onChange={updateServerField} required /></label>
+              <label>Heartbeat interval (ms)<input name="heartbeat_interval_ms" type="number" min="100" value={serverForm.heartbeat_interval_ms} onChange={updateServerField} required /></label>
+            </div>
+            <p className="section-copy">{startingCluster
+              ? 'Use the standalone supervisor to launch the cluster. Each server uses the next cache and dashboard port. Use the same settings to restart stopped servers.'
+              : 'To start a member of an existing cluster, enter its address and the same ordered node list, partitioner, and copy count as the other members.'}</p>
+            <button className="primary-button" disabled={serverLoading}>{serverLoading ? 'Starting…' : startingCluster ? 'Start cluster' : 'Start server'}</button>
+            {result && <div className={result.includes('failed') ? 'result-box error' : 'result-box'}>{result}</div>}
+          </form>
+          <div className="managed-server-list">
+            <div className="panel-heading"><h3>Managed servers</h3></div>
+            {servers.length === 0 ? <div className="empty-state"><p>No child servers are running.</p></div> : servers.map((server) => (
+              <div className="managed-server-row" key={server.node_id}>
+                <div><strong>{server.node_id}</strong><span className="mono">Cache {server.address} · API {server.dashboard_address} · {server.replication_factor} copies</span></div>
+                <span className="node-status healthy"><span className="status-dot live" />{server.status} · PID {server.pid}</span>
+                <button className="danger-button" type="button" onClick={() => stopServer(server.node_id)}>Stop</button>
+              </div>
+            ))}
+          </div>
+        </section>}
 
         <section className="endpoint-bar"><div><span className="endpoint-label">DASHBOARD API</span><span className="endpoint-hint">{connected ? `Connected to ${connectedEndpoint}` : 'Connect this view to any CacheX node'}</span></div><form onSubmit={saveEndpoint}><input value={apiBase} onChange={updateEndpoint} aria-label="Dashboard API endpoint" /><button type="submit" disabled={connected && connectedEndpoint === apiBase.replace(/\/$/, '')}>{connected && connectedEndpoint === apiBase.replace(/\/$/, '') ? 'Connected' : 'Connect'}</button></form></section>
       </main>

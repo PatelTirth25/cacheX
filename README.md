@@ -309,7 +309,7 @@ A key is assigned to the next node clockwise on the ring.
 
 # Replication
 
-CacheX will implement primary-replica replication.
+CacheX uses primary-replica replication across a configured cluster.
 
 ```text
 Client
@@ -319,17 +319,14 @@ Primary Node
    |
    +---- Store Locally
    |
-   +---- Replicate ----> Replica Node
+   +---- Replicate ----> Replica Nodes
 ```
 
-Initial configurations:
-
-```text
-Replication Factor = 1
-Replication Factor = 2
-```
-
-These configurations will be used to measure the trade-off between redundancy and performance.
+The replication factor counts all copies of a key, including the primary. It
+can range from one to the number of servers in the topology. Every server and
+client uses the same ordered node list, partitioner, and replication factor.
+The local dashboard supervisor can start the whole topology from a server
+count. See [commands.md](commands.md) for an example.
 
 # Failure Detection
 
@@ -491,7 +488,7 @@ Add:
 
 ```text
 Primary-Replica Replication
-Replication Factor 1 and 2
+Configurable Replication Factor
 Heartbeats
 Failure Detection
 Basic Recovery / Rerouting
@@ -501,9 +498,9 @@ Phase 4 uses the existing static topology. The preferred startup and manual
 testing commands are documented in [commands.md](commands.md). Environment
 variables remain supported for compatibility, but are no longer required.
 
-Mutations are written locally and sent to the replica using internal framed
-protocol commands. Replica application does not fan out again, preventing
-replication loops. Nodes exchange `Heartbeat` messages every second by
+Mutations are written locally and sent concurrently to the configured replicas
+using internal framed protocol commands. Each replica applies the request
+locally. Nodes check peer identity every second by
 default and log `SUSPECT`, `DEAD` (after three missed probes), and `RECOVERED`
 transitions. The client retries key operations against the replica candidates
 when the primary connection fails, providing basic rerouting during failure.

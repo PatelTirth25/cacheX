@@ -1,7 +1,10 @@
 use std::io::{self, Write};
 
 use cachex_cli::{format_response, parse_command};
-use cachex_client::{ClusterClient, Node, PartitionerKind, parse_nodes, partitioner_from_env};
+use cachex_client::{
+    ClusterClient, Node, PartitionerKind, parse_nodes, partitioner_from_env,
+    validate_replication_factor,
+};
 
 const DEFAULT_ADDR: &str = "127.0.0.1:7000";
 
@@ -13,33 +16,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let addr = option(&args, "--addr", "CACHEX_ADDR", DEFAULT_ADDR);
-    let client = if let Some(nodes) = option_optional(&args, "--nodes", "CACHEX_NODES") {
-        let kind = partitioner_from_env(&option(
-            &args,
-            "--partitioner",
-            "CACHEX_PARTITIONER",
-            "consistent",
-        ))?;
-        ClusterClient::new_with_replication_factor(
+    let (nodes, kind) = if let Some(nodes) = option_optional(&args, "--nodes", "CACHEX_NODES") {
+        (
             parse_nodes(&nodes)?,
-            kind,
-            option(
+            partitioner_from_env(&option(
                 &args,
-                "--replication-factor",
-                "CACHEX_REPLICATION_FACTOR",
-                "1",
-            )
-            .parse()?,
-        )?
+                "--partitioner",
+                "CACHEX_PARTITIONER",
+                "consistent",
+            ))?,
+        )
     } else {
-        ClusterClient::new(
+        (
             vec![Node {
                 id: "node-1".into(),
-                address: addr.clone(),
+                address: addr,
             }],
             PartitionerKind::Modulo,
-        )?
+        )
     };
+    let replication_factor = option(
+        &args,
+        "--replication-factor",
+        "CACHEX_REPLICATION_FACTOR",
+        "1",
+    )
+    .parse()?;
+    validate_replication_factor(replication_factor, nodes.len())?;
+    let client = ClusterClient::new_with_replication_factor(nodes, kind, replication_factor)?;
     println!(
         "Connected to CacheX ({})",
         client
@@ -110,5 +114,5 @@ fn print_usage() {
     println!("  --addr <host:port>");
     println!("  --nodes <id=addr,...>");
     println!("  --partitioner <consistent|modulo>");
-    println!("  --replication-factor <1|2>");
+    println!("  --replication-factor <copies>  Between 1 and the number of nodes");
 }
