@@ -164,6 +164,14 @@ async fn supervisor_launches_four_servers_and_client_fails_over_to_last_copy() {
     let topology = servers[0]["nodes"].as_str().unwrap();
     for server in servers {
         assert_eq!(server["nodes"], topology);
+        assert_eq!(server["partitioner"], "modulo");
+        assert_eq!(server["capacity"], 10_000);
+        assert_eq!(server["heartbeat_interval_ms"], 1_000);
+        assert!(
+            server["aof_path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with(".aof"))
+        );
         let address = server["dashboard_address"].as_str().unwrap();
         let (_, overview) = http(address, "GET", "/api/overview", "").unwrap();
         assert_eq!(overview["nodes"].as_array().unwrap().len(), NODE_COUNT);

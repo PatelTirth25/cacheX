@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { createRoot } from 'react-dom/client'
+import { ResearchLab } from './research-lab'
 import './styles.css'
 
 const initialOverview = {
@@ -84,7 +85,17 @@ function App() {
   const [telemetry, setTelemetry] = useState(initialMetrics)
   const [metricHistory, setMetricHistory] = useState([])
   const [clusterMetrics, setClusterMetrics] = useState([])
+  const [pollingPaused, setPollingPaused] = useState(false)
   const startingCluster = Number(serverForm.server_count) > 1
+  const viewTitles = {
+    overview: 'System overview',
+    explorer: 'Key explorer',
+    nodes: 'Cluster nodes',
+    servers: 'Server manager',
+    workloads: 'Cluster control & load',
+    experiments: 'Experiments',
+    results: 'Research results',
+  }
 
   const fetchOverview = useCallback(async () => {
     setLoading(true)
@@ -164,22 +175,25 @@ function App() {
   }, [dataApiBase, servers])
 
   useEffect(() => {
+    if (pollingPaused) return undefined
     fetchOverview()
     const timer = setInterval(fetchOverview, 5000)
     return () => clearInterval(timer)
-  }, [fetchOverview])
+  }, [fetchOverview, pollingPaused])
 
   useEffect(() => {
+    if (pollingPaused) return undefined
     fetchMetrics()
     const metricsTimer = setInterval(fetchMetrics, 1000)
     return () => clearInterval(metricsTimer)
-  }, [fetchMetrics])
+  }, [fetchMetrics, pollingPaused])
 
   useEffect(() => {
+    if (pollingPaused) return undefined
     fetchClusterMetrics()
     const clusterMetricsTimer = setInterval(fetchClusterMetrics, 5000)
     return () => clearInterval(clusterMetricsTimer)
-  }, [fetchClusterMetrics])
+  }, [fetchClusterMetrics, pollingPaused])
 
   const metrics = useMemo(() => [
     { label: 'Nodes', value: `${overview.nodes.filter((node) => node.status === 'healthy').length} / ${overview.nodes.length || '—'}`, note: overview.nodes.some((node) => node.status !== 'healthy') ? 'degraded' : 'all healthy', tone: overview.nodes.some((node) => node.status !== 'healthy') ? 'red' : 'green' },
@@ -313,20 +327,24 @@ function App() {
           <button className={activeView === 'explorer' ? 'nav-item active' : 'nav-item'} onClick={() => setActiveView('explorer')}><span>⌕</span> Key explorer</button>
           <button className={activeView === 'nodes' ? 'nav-item active' : 'nav-item'} onClick={() => setActiveView('nodes')}><span>◈</span> Cluster nodes</button>
           <button className={activeView === 'servers' ? 'nav-item active' : 'nav-item'} onClick={() => setActiveView('servers')}><span>＋</span> Server manager</button>
+          <button className={activeView === 'workloads' ? 'nav-item active' : 'nav-item'} onClick={() => setActiveView('workloads')}><span>⌁</span> Workloads</button>
+          <button className={activeView === 'experiments' ? 'nav-item active' : 'nav-item'} onClick={() => setActiveView('experiments')}><span>◇</span> Experiments</button>
+          <button className={activeView === 'results' ? 'nav-item active' : 'nav-item'} onClick={() => setActiveView('results')}><span>▥</span> Results</button>
         </nav>
         <div className="sidebar-footer"><span className={connected ? 'status-dot live' : 'status-dot'}></span><span>{connected ? 'Live connection' : 'Disconnected'}</span></div>
       </aside>
 
       <main className="main-content">
         <header className="topbar">
-          <div><p className="kicker">DISTRIBUTED CACHE / PHASE 5</p><h1>{activeView === 'overview' ? 'System overview' : activeView === 'explorer' ? 'Key explorer' : activeView === 'nodes' ? 'Cluster nodes' : 'Server manager'}</h1></div>
-          <div className="topbar-actions"><span className="last-sync">{lastUpdated ? `Updated ${lastUpdated.toLocaleTimeString()}` : 'Waiting for sync'}</span><button className="icon-button" onClick={fetchOverview} aria-label="Refresh dashboard">↻</button></div>
+          <div><p className="kicker">DISTRIBUTED CACHE / PHASE 5</p><h1>{viewTitles[activeView]}</h1></div>
+          <div className="topbar-actions"><span className="last-sync">{pollingPaused ? 'Live polling paused' : lastUpdated ? `Updated ${lastUpdated.toLocaleTimeString()}` : 'Waiting for sync'}</span><button className="pause-button" onClick={() => setPollingPaused((paused) => !paused)}>{pollingPaused ? 'Resume' : 'Pause'}</button><button className="icon-button" onClick={fetchOverview} aria-label="Refresh dashboard">↻</button></div>
         </header>
 
         {activeView === 'overview' && <>
           <section className="hero-panel"><div><p className="kicker accent">REPLICATION MONITOR</p><h2>Keep every byte<br /><em>within reach.</em></h2><p className="hero-copy">A clear view of CacheX health, capacity, and node coordination.</p></div><div className="pulse-visual"><div className="pulse-ring ring-one"></div><div className="pulse-ring ring-two"></div><div className="pulse-core"><span>{overview.replication_factor}×</span><small>copies</small></div></div></section>
           <section className="metric-grid">{metrics.map((metric) => <article className="metric-card" key={metric.label}><div className={`metric-icon ${metric.tone}`}></div><p>{metric.label}</p><strong>{metric.value}</strong><span>{metric.note}</span></article>)}</section>
-          <section className="chart-grid"><ChartCard title="Throughput (req/sec)" color="#70a9ff" values={metricHistory.map((sample) => sample.requests_per_sec)} suffix=" req/s" /><ChartCard title="Cache hit ratio" color="#54d2ba" values={metricHistory.map((sample) => sample.hit_rate)} suffix="%" max={100} /><ChartCard title="GET latency (P50 / P95 / P99)" color="#ff8c70" values={metricHistory.map((sample) => sample.latency_us.p99)} suffix=" μs" /></section>
+          <section className="chart-grid"><ChartCard title="Throughput (req/sec)" color="#70a9ff" values={metricHistory.map((sample) => sample.requests_per_sec)} suffix=" req/s" /><ChartCard title="Cache hit ratio" color="#54d2ba" values={metricHistory.map((sample) => sample.hit_rate)} suffix="%" max={100} /><LatencyChartCard samples={metricHistory} /></section>
+          <ClusterRing nodes={overview.nodes} replicationFactor={overview.replication_factor} />
           <NodeMetricsTable nodes={overview.nodes} localNode={overview.node} telemetry={telemetry} clusterMetrics={clusterMetrics} />
           <section className="panel activity-panel overview-activity"><div className="panel-heading"><div><p className="kicker">RECENT ACTIVITY</p><h3>Command trail</h3></div><span className="count-badge">{history.length}</span></div>{history.length === 0 ? <div className="empty-state"><span>✦</span><p>Your command history will appear here.</p></div> : <div className="activity-list">{history.map((item, index) => <div className="activity-row" key={`${item.time.toISOString()}-${index}`}><span className={`activity-method ${item.operation.toLowerCase()}`}>{item.operation}</span><span className="activity-key">{item.key}</span><span className="activity-result">{item.result}</span></div>)}</div>}</section>
         </>}
@@ -372,6 +390,8 @@ function App() {
           </div>
         </section>}
 
+        <ResearchLab activeView={activeView} apiBase={apiBase} dataApiBase={dataApiBase} servers={servers} overview={overview} onRefresh={fetchOverview} />
+
         <section className="endpoint-bar"><div><span className="endpoint-label">DASHBOARD API</span><span className="endpoint-hint">{connected ? `Connected to ${connectedEndpoint}` : 'Connect this view to any CacheX node'}</span></div><form onSubmit={saveEndpoint}><input value={apiBase} onChange={updateEndpoint} aria-label="Dashboard API endpoint" /><button type="submit" disabled={connected && connectedEndpoint === apiBase.replace(/\/$/, '')}>{connected && connectedEndpoint === apiBase.replace(/\/$/, '') ? 'Connected' : 'Connect'}</button></form></section>
       </main>
     </div>
@@ -390,6 +410,30 @@ function ChartCard({ title, color, values, suffix, max }) {
   }).join(' ')
   const latest = chartValues[chartValues.length - 1]
   return <section className="panel chart-card"><div className="chart-title"><span>{title}</span><strong>{latest.toFixed(latest < 10 ? 1 : 0)}{suffix}</strong></div><svg className="sparkline" viewBox={`0 0 ${width} ${height}`} role="img" aria-label={`${title} chart`}><line x1="0" y1="25" x2={width} y2="25" /><line x1="0" y1="60" x2={width} y2="60" /><line x1="0" y1="95" x2={width} y2="95" /><polyline points={points} fill="none" stroke={color} strokeWidth="2" /></svg><div className="chart-axis"><span>−60s</span><span>now</span></div></section>
+}
+
+function linePoints(values, width, height, ceiling) {
+  const chartValues = values.length ? values : [0]
+  return chartValues.map((value, index) => {
+    const x = chartValues.length === 1 ? width / 2 : (index / (chartValues.length - 1)) * width
+    const y = height - Math.min(value / ceiling, 1) * (height - 10) - 5
+    return `${x},${y}`
+  }).join(' ')
+}
+
+function LatencyChartCard({ samples }) {
+  const width = 280
+  const height = 112
+  const p50 = samples.map((sample) => sample.latency_us.p50)
+  const p95 = samples.map((sample) => sample.latency_us.p95)
+  const p99 = samples.map((sample) => sample.latency_us.p99)
+  const ceiling = Math.max(...p99, 1)
+  const latest = p99[p99.length - 1] || 0
+  return <section className="panel chart-card"><div className="chart-title"><span>GET latency</span><strong>{latest.toFixed(0)} μs p99</strong></div><svg className="sparkline latency-sparkline" viewBox={`0 0 ${width} ${height}`} role="img" aria-label="GET latency p50 p95 and p99 chart"><line x1="0" y1="25" x2={width} y2="25" /><line x1="0" y1="60" x2={width} y2="60" /><line x1="0" y1="95" x2={width} y2="95" /><polyline points={linePoints(p50, width, height, ceiling)} fill="none" stroke="#94a3b8" strokeWidth="1.25" /><polyline points={linePoints(p95, width, height, ceiling)} fill="none" stroke="#f4c267" strokeWidth="1.5" /><polyline points={linePoints(p99, width, height, ceiling)} fill="none" stroke="#ff8c70" strokeWidth="2" /></svg><div className="chart-legend"><span className="p50">p50</span><span className="p95">p95</span><span className="p99">p99</span><span className="legend-time">−60s → now</span></div></section>
+}
+
+function ClusterRing({ nodes, replicationFactor }) {
+  return <section className="panel cluster-ring-panel"><div className="panel-heading"><div><p className="kicker">HASH RING</p><h3>Placement map</h3></div><span className="live-pill">{replicationFactor} copies per key</span></div><div className="cluster-ring">{nodes.length === 0 ? <div className="empty-state"><p>Start a cluster to populate the ring.</p></div> : nodes.map((node) => <div className={`ring-node ${node.status}`} key={node.id}><span className="node-avatar">{node.id.slice(-1).toUpperCase()}</span><strong>{node.id}</strong><small>{node.address}</small><em>{node.status}</em></div>)}</div></section>
 }
 
 function NodeMetricsTable({ nodes, localNode, telemetry, clusterMetrics }) {

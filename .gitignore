@@ -1,2 +1,33 @@
-/target
-cachex.aof
+# Rust build output
+/target/
+
+# CacheX runtime state
+*.aof
+*.log
+*.pid
+/.control/
+/cachex-cluster/
+/cachex-cluster-test/
+/scripts/.cluster-pids
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+
+# Generated repository reports
+/repomix-output.md
+/repomix-output.txt
+
+# Local agent and skill artifacts
+/.opencode/
+/agent/
+/data/
+/skills/
+/skills-lock.json
+
+# Editors and operating systems
+/.idea/
+/.vscode/
+.DS_Store
+Thumbs.db

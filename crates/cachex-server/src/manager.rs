@@ -61,7 +61,11 @@ impl ManagedServer {
             "pid": self.child.id(),
             "address": self.config.address,
             "dashboard_address": self.config.dashboard_address,
+            "aof_path": self.config.aof_path,
+            "partitioner": self.config.cluster.partitioner.as_str(),
             "replication_factor": self.config.cluster.replication_factor,
+            "capacity": self.config.capacity,
+            "heartbeat_interval_ms": self.config.heartbeat_interval_ms,
             "nodes": self.config.cluster.nodes_arg(),
             "status": "running",
         })
